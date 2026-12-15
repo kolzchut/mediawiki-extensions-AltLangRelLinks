@@ -13,7 +13,9 @@ use Wikimedia\Rdbms\IReadableDatabase;
  * wiki, which answers 404, or a page that is a redirect to another wiki. The
  * second is how a language wiki holds an untranslated page: TranslationManager
  * creates it as `#REDIRECT [[he:...]]`, and MediaWiki answers it with a 302 to
- * the Hebrew page. Neither may be an hreflang alternate.
+ * the Hebrew page. Neither may be an hreflang alternate. A redirect within the
+ * target wiki comes with the namespace it leads to, since that page is what the
+ * reader is served.
  *
  * The page row is read from the target wiki's database through the load
  * balancer, as HubLookup reads the hub. Results are held in the WAN cache,
@@ -34,7 +36,8 @@ class TargetLookup {
 	/** Upper bound on staleness, should a purge be missed */
 	private const TTL = WANObjectCache::TTL_HOUR;
 
-	private const CACHE_VERSION = 1;
+	/** 2: the cached value became an array that carries the redirect's namespace */
+	private const CACHE_VERSION = 2;
 
 	/**
 	 * @param IConnectionProvider $connectionProvider
@@ -53,11 +56,14 @@ class TargetLookup {
 	 * @param string $wiki The target's wiki ID (database domain)
 	 * @param int $namespace
 	 * @param string $dbKey
-	 * @return string One of the class constants
+	 * @return array{status:string,redirectNamespace:?int} The status is one of
+	 *  the class constants. The redirect namespace is that of the page a local
+	 *  redirect leads to, and null for every other status and for a redirect
+	 *  whose redirect row is missing.
 	 */
-	public function getStatus( string $wiki, int $namespace, string $dbKey ): string {
+	public function getTarget( string $wiki, int $namespace, string $dbKey ): array {
 		if ( $dbKey === '' ) {
-			return self::MISSING;
+			return self::result( self::MISSING );
 		}
 		return $this->wanCache->getWithSetCallback(
 			$this->makeKey( $wiki, $namespace, $dbKey ),
@@ -74,9 +80,9 @@ class TargetLookup {
 	}
 
 	/**
-	 * @return string One of the class constants
+	 * @return array{status:string,redirectNamespace:?int} As getTarget()
 	 */
-	public function fetch( IReadableDatabase $dbr, int $namespace, string $dbKey ): string {
+	public function fetch( IReadableDatabase $dbr, int $namespace, string $dbKey ): array {
 		$page = $dbr->newSelectQueryBuilder()
 			->select( [ 'page_id', 'page_is_redirect' ] )
 			->from( 'page' )
@@ -84,10 +90,10 @@ class TargetLookup {
 			->caller( __METHOD__ )
 			->fetchRow();
 		if ( !$page ) {
-			return self::MISSING;
+			return self::result( self::MISSING );
 		}
 		if ( !$page->page_is_redirect ) {
-			return self::PAGE;
+			return self::result( self::PAGE );
 		}
 		$target = $dbr->newSelectQueryBuilder()
 			->select( [ 'rd_namespace', 'rd_title', 'rd_interwiki' ] )
@@ -95,11 +101,22 @@ class TargetLookup {
 			->where( [ 'rd_from' => (int)$page->page_id ] )
 			->caller( __METHOD__ )
 			->fetchRow();
-		// Without its redirect row the target cannot be told from here. Such a
-		// page is kept, as every alternate was before this check.
-		return ( $target && (string)$target->rd_interwiki !== '' )
-			? self::OFFSITE_REDIRECT
-			: self::LOCAL_REDIRECT;
+		if ( !$target ) {
+			// Without its redirect row the target cannot be told from here. Such a
+			// page is kept, as every alternate was before this check.
+			return self::result( self::LOCAL_REDIRECT );
+		}
+		if ( (string)$target->rd_interwiki !== '' ) {
+			return self::result( self::OFFSITE_REDIRECT );
+		}
+		return self::result( self::LOCAL_REDIRECT, (int)$target->rd_namespace );
+	}
+
+	/**
+	 * @return array{status:string,redirectNamespace:?int}
+	 */
+	private static function result( string $status, ?int $redirectNamespace = null ): array {
+		return [ 'status' => $status, 'redirectNamespace' => $redirectNamespace ];
 	}
 
 	private function makeKey( string $wiki, int $namespace, string $dbKey ): string {

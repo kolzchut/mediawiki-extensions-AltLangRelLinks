@@ -431,15 +431,69 @@ class HooksTest extends MediaWikiUnitTestCase {
 		$this->assertSame( [ 'he', 'ar', 'x-default' ], array_keys( $this->alternates() ) );
 	}
 
-	public function testLocalRedirectIsKept() {
-		$ruDb = $this->newHubDb(
+	/**
+	 * @param int|string $namespace The redirect's target namespace, as the
+	 *  redirect table returns it
+	 */
+	private function newLocalRedirectDb( $namespace ): IReadableDatabase {
+		return $this->newHubDb(
 			[ '0:Old' => self::pageRow( 5, NS_MAIN, 'Old', true ) ],
-			[ 5 => [ 'rd_namespace' => NS_MAIN, 'rd_title' => 'New', 'rd_interwiki' => '' ] ],
+			[ 5 => [ 'rd_namespace' => $namespace, 'rd_title' => 'New', 'rd_interwiki' => '' ] ],
 			[]
 		);
-		$hooks = $this->newHooks( [ 'LanguageCode' => 'he' ], null, false, [ 'kz_ru' => $ruDb ] );
+	}
+
+	public function testLocalRedirectIsKept() {
+		$hooks = $this->newHooks( [ 'LanguageCode' => 'he' ], null, false, [
+			'kz_ru' => $this->newLocalRedirectDb( NS_MAIN ),
+		] );
 		$this->runHook( $hooks, [ 'lang' => 'he', 'text' => 'H', 'links' => [ 'ru:Old' ] ] );
 		$this->assertSame( self::url( 'ru', 'Old' ), $this->alternates()['ru'] ?? null );
+	}
+
+	public static function provideLocalRedirectNamespaces() {
+		// Main's setting: NS_MAIN and NS_PROJECT; 118 is its limbo namespace.
+		$main = [ NS_MAIN, NS_PROJECT ];
+		return [
+			'into the main namespace' => [ $main, NS_MAIN, true ],
+			'into the project namespace' => [ $main, NS_PROJECT, true ],
+			'into limbo' => [ $main, 118, false ],
+			'into limbo, as the database returns it' => [ $main, '118', false ],
+			'into a non-content namespace, by default' => [ null, NS_PROJECT, false ],
+		];
+	}
+
+	/**
+	 * A redirect within the target wiki serves the page it leads to, so it is an
+	 * alternate only when that page is in an alternate namespace.
+	 *
+	 * @dataProvider provideLocalRedirectNamespaces
+	 */
+	public function testLocalRedirectIsKeptOnlyIntoAnAlternateNamespace(
+		?array $namespaces, $redirectNamespace, bool $kept
+	) {
+		$hooks = $this->newHooks(
+			[ 'LanguageCode' => 'he', 'AltLangRelLinksNamespaces' => $namespaces ],
+			null,
+			false,
+			[ 'kz_ru' => $this->newLocalRedirectDb( $redirectNamespace ) ]
+		);
+		$this->runHook( $hooks, [ 'lang' => 'he', 'text' => 'H', 'links' => [ 'ar:A', 'ru:Old' ] ] );
+		$this->assertSame(
+			$kept ? [ 'he', 'ar', 'ru', 'x-default' ] : [ 'he', 'ar', 'x-default' ],
+			array_keys( $this->alternates() )
+		);
+	}
+
+	public function testRedirectIntoLimboAsTheOnlyOtherVersionLeavesNoSet() {
+		$hooks = $this->newHooks(
+			[ 'LanguageCode' => 'he', 'AltLangRelLinksNamespaces' => [ NS_MAIN, NS_PROJECT ] ],
+			null,
+			false,
+			[ 'kz_ru' => $this->newLocalRedirectDb( 118 ) ]
+		);
+		$this->runHook( $hooks, [ 'lang' => 'he', 'text' => 'H', 'links' => [ 'ru:Old' ] ] );
+		$this->assertSame( [], $this->links );
 	}
 
 	public function testNoAlternatesWhenEveryOtherVersionIsUntranslated() {

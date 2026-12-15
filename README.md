@@ -60,8 +60,12 @@ Each other language's version is then looked up on its own wiki, and it gets an
 alternate only when the page exists and is not a redirect to another wiki. A
 language wiki holds an untranslated page as a redirect to the hub page, which
 MediaWiki answers with a 302, and a missing page answers 404: neither belongs in
-an hreflang set. A redirect within the target wiki is kept, since that wiki
-serves it. The status is held in the WAN cache for an hour, and each wiki clears
+an hreflang set. A redirect within the target wiki is kept when the page it
+leads to is in one of the alternate namespaces (`$wgAltLangRelLinksNamespaces`),
+since that wiki serves the redirect as that page. A redirect into any other
+namespace is dropped: the page it serves is outside the alternates, and may be
+noindex, as main's limbo namespace is. The namespace is judged by this wiki's
+setting, since every wiki of a farm shares it. The status is held in the WAN cache for an hour, and each wiki clears
 the entry for one of its own pages when the page is edited, moved or deleted. If
 the target wiki cannot be read, the alternate is kept.
 
