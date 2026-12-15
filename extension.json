@@ -1,6 +1,6 @@
 {
 	"name": "AltLangRelLinks",
-	"version": "2.0.0",
+	"version": "2.1.0",
 	"author": [
 		"Dror S. [FFS]"
 	],
@@ -68,7 +68,8 @@
 	"Hooks": {
 		"BeforePageDisplay": "AltLangRelLinksHooks",
 		"LinksUpdateComplete": "AltLangRelLinksHooks",
-		"PageDeleteComplete": "AltLangRelLinksHooks"
+		"PageDeleteComplete": "AltLangRelLinksHooks",
+		"PageMoveComplete": "AltLangRelLinksHooks"
 	},
 	"manifest_version": 2
 }

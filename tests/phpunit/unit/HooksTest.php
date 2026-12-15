@@ -18,6 +18,7 @@ use MediaWikiUnitTestCase;
 use Skin;
 use Wikimedia\ObjectCache\HashBagOStuff;
 use Wikimedia\ObjectCache\WANObjectCache;
+use Wikimedia\Rdbms\DBConnectionError;
 use Wikimedia\Rdbms\IConnectionProvider;
 use Wikimedia\Rdbms\IReadableDatabase;
 
@@ -26,6 +27,7 @@ use Wikimedia\Rdbms\IReadableDatabase;
  * @covers \MediaWiki\Extension\AltLangRelLinks\HubLookup
  * @covers \MediaWiki\Extension\AltLangRelLinks\WikiNamespaces
  * @covers \MediaWiki\Extension\AltLangRelLinks\LanguageSetBuilder
+ * @covers \MediaWiki\Extension\AltLangRelLinks\TargetLookup
  */
 class HooksTest extends MediaWikiUnitTestCase {
 	use HubTestTrait;
@@ -43,10 +45,19 @@ class HooksTest extends MediaWikiUnitTestCase {
 		return $query ? $url . '?' . http_build_query( $query ) : $url;
 	}
 
+	/**
+	 * @param array $config
+	 * @param IReadableDatabase|null $hubDb kz_he. Each wiki not given here or in
+	 *  $wikiDbs has every page, and no redirects.
+	 * @param bool $conversion
+	 * @param array<string,IReadableDatabase|null> $wikiDbs By wiki ID; null
+	 *  makes every read of that wiki fail
+	 */
 	private function newHooks(
 		array $config = [],
 		?IReadableDatabase $hubDb = null,
-		bool $conversion = false
+		bool $conversion = false,
+		array $wikiDbs = []
 	): Hooks {
 		$config = new HashConfig( $config + [
 			'AltLangRelLinksWikis' => [ 'he' => 'kz_he', 'ar' => 'kz_ar', 'ru' => 'kz_ru' ],
@@ -64,12 +75,18 @@ class HooksTest extends MediaWikiUnitTestCase {
 			'CanonicalServer' => self::SERVER,
 		] );
 
-		$provider = $this->createMock( IConnectionProvider::class );
 		if ( $hubDb ) {
-			$provider->method( 'getReplicaDatabase' )->with( 'kz_he' )->willReturn( $hubDb );
-		} else {
-			$provider->expects( $this->never() )->method( 'getReplicaDatabase' );
+			$wikiDbs += [ 'kz_he' => $hubDb ];
 		}
+		$provider = $this->createMock( IConnectionProvider::class );
+		$provider->method( 'getReplicaDatabase' )->willReturnCallback(
+			function ( $wiki ) use ( $wikiDbs ) {
+				if ( array_key_exists( $wiki, $wikiDbs ) && $wikiDbs[$wiki] === null ) {
+					throw new DBConnectionError( null, "No connection to $wiki" );
+				}
+				return $wikiDbs[$wiki] ?? $this->newOpenDb();
+			}
+		);
 
 		$nsInfo = $this->createMock( NamespaceInfo::class );
 		$nsInfo->method( 'isContent' )->willReturnCallback( static fn ( $ns ) => $ns === NS_MAIN );
@@ -365,5 +382,99 @@ class HooksTest extends MediaWikiUnitTestCase {
 		$this->assertSame( self::url( 'he', $heTitle ), $alternates['he'] ?? null );
 		$this->assertSame( self::url( 'he', $heTitle ), $alternates['x-default'] ?? null );
 		$this->assertSame( self::url( 'ar', $arTitle ), $alternates['ar'] ?? null );
+	}
+
+	// Alternates that the target wiki does not serve
+
+	/**
+	 * An untranslated page: TranslationManager's `#REDIRECT [[he:...]]` on ar.
+	 */
+	private function newUntranslatedDb( string $title ): IReadableDatabase {
+		return $this->newHubDb(
+			[ "0:$title" => self::pageRow( 5, NS_MAIN, $title, true ) ],
+			[ 5 => [ 'rd_namespace' => NS_MAIN, 'rd_title' => 'H', 'rd_interwiki' => 'he' ] ],
+			[]
+		);
+	}
+
+	public function testHubPageDropsAnUntranslatedVersion() {
+		$hooks = $this->newHooks( [ 'LanguageCode' => 'he' ], null, false, [
+			'kz_ru' => $this->newUntranslatedDb( 'R' ),
+		] );
+		$this->runHook( $hooks, [ 'lang' => 'he', 'text' => 'H', 'links' => [ 'ar:A', 'ru:R' ] ] );
+		$this->assertSame(
+			[
+				'he' => self::url( 'he', 'H' ),
+				'ar' => self::url( 'ar', 'A' ),
+				'x-default' => self::url( 'he', 'H' ),
+			],
+			$this->alternates()
+		);
+	}
+
+	public function testArabicPageDropsAnUntranslatedVersionFromTheHub() {
+		$hubDb = $this->newHubDb(
+			[ '0:H' => self::pageRow( 1, NS_MAIN, 'H' ) ],
+			[],
+			[ 1 => [ 'ar' => 'A', 'ru' => 'R' ] ]
+		);
+		$hooks = $this->newHooks( [], $hubDb, false, [ 'kz_ru' => $this->newUntranslatedDb( 'R' ) ] );
+		$this->runHook( $hooks, [ 'links' => [ 'he:H' ] ] );
+		$this->assertSame( [ 'he', 'ar', 'x-default' ], array_keys( $this->alternates() ) );
+	}
+
+	public function testMissingVersionIsDropped() {
+		$hooks = $this->newHooks( [ 'LanguageCode' => 'he' ], null, false, [
+			'kz_ru' => $this->newHubDb( [], [], [] ),
+		] );
+		$this->runHook( $hooks, [ 'lang' => 'he', 'text' => 'H', 'links' => [ 'ar:A', 'ru:Gone' ] ] );
+		$this->assertSame( [ 'he', 'ar', 'x-default' ], array_keys( $this->alternates() ) );
+	}
+
+	public function testLocalRedirectIsKept() {
+		$ruDb = $this->newHubDb(
+			[ '0:Old' => self::pageRow( 5, NS_MAIN, 'Old', true ) ],
+			[ 5 => [ 'rd_namespace' => NS_MAIN, 'rd_title' => 'New', 'rd_interwiki' => '' ] ],
+			[]
+		);
+		$hooks = $this->newHooks( [ 'LanguageCode' => 'he' ], null, false, [ 'kz_ru' => $ruDb ] );
+		$this->runHook( $hooks, [ 'lang' => 'he', 'text' => 'H', 'links' => [ 'ru:Old' ] ] );
+		$this->assertSame( self::url( 'ru', 'Old' ), $this->alternates()['ru'] ?? null );
+	}
+
+	public function testNoAlternatesWhenEveryOtherVersionIsUntranslated() {
+		$hooks = $this->newHooks( [ 'LanguageCode' => 'he' ], null, false, [
+			'kz_ar' => $this->newUntranslatedDb( 'A' ),
+			'kz_ru' => $this->newUntranslatedDb( 'R' ),
+		] );
+		$this->runHook( $hooks, [ 'lang' => 'he', 'text' => 'H', 'links' => [ 'ar:A', 'ru:R' ] ] );
+		$this->assertSame( [], $this->links );
+	}
+
+	public function testUnreadableTargetWikiKeepsTheAlternate() {
+		$hooks = $this->newHooks( [ 'LanguageCode' => 'he' ], null, false, [ 'kz_ru' => null ] );
+		$this->runHook( $hooks, [ 'lang' => 'he', 'text' => 'H', 'links' => [ 'ru:R' ] ] );
+		$this->assertSame( [ 'he', 'ru', 'x-default' ], array_keys( $this->alternates() ) );
+	}
+
+	public function testTargetIsLookedUpInItsOwnNamespace() {
+		$ruDb = $this->newHubDb(
+			[ '4:Вопросы_и_ответы' => self::pageRow( 5, NS_PROJECT, 'Вопросы_и_ответы' ) ],
+			[],
+			[]
+		);
+		$hooks = $this->newHooks(
+			[ 'LanguageCode' => 'he', 'AltLangRelLinksNamespaces' => [ NS_PROJECT ] ],
+			null,
+			false,
+			[ 'kz_ru' => $ruDb, 'kz_ar' => $this->newHubDb( [], [], [] ) ]
+		);
+		$this->runHook( $hooks, [
+			'lang' => 'he',
+			'ns' => NS_PROJECT,
+			'text' => 'כל-זכות:שאלות ותשובות',
+			'links' => [ 'ru:Коль Зхут:Вопросы и ответы', 'ar:كل الحق:Gone' ],
+		] );
+		$this->assertSame( [ 'he', 'ru', 'x-default' ], array_keys( $this->alternates() ) );
 	}
 }

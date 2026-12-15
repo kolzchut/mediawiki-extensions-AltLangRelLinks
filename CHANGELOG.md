@@ -5,6 +5,17 @@ All notable changes to the AltLangRelLinks extension will be documented in this 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [2.1.0] - 2026-12-15
+
+### Fixed
+- An alternate is added only when its page exists on its own wiki and is not a
+  redirect to another wiki. An untranslated page on a language wiki is a
+  redirect to the Hebrew page, which answers 302, and a missing page answers
+  404; both were listed as alternates. A redirect within the same wiki is still
+  an alternate. Each wiki clears the cached status of its own page when the page
+  is edited, moved or deleted, and the status expires after an hour in any case
+  (kolzchut/kz-mediawiki-main#321)
+
 ## [2.0.0] - 2026-11-11
 
 ### Added

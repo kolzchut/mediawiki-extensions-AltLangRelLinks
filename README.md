@@ -56,6 +56,15 @@ Only the languages in `$wgAltLangRelLinksWikis` get an alternate, so a link to a
 language the farm does not run (an old `en:` link, say) never becomes one.
 `x-default` points at the hub page.
 
+Each other language's version is then looked up on its own wiki, and it gets an
+alternate only when the page exists and is not a redirect to another wiki. A
+language wiki holds an untranslated page as a redirect to the hub page, which
+MediaWiki answers with a 302, and a missing page answers 404: neither belongs in
+an hreflang set. A redirect within the target wiki is kept, since that wiki
+serves it. The status is held in the WAN cache for an hour, and each wiki clears
+the entry for one of its own pages when the page is edited, moved or deleted. If
+the target wiki cannot be read, the alternate is kept.
+
 ### Canonical link
 
 Every page with a wiki page behind it (not special pages) gets a
