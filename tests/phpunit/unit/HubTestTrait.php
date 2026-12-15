@@ -83,6 +83,26 @@ trait HubTestTrait {
 		return $db;
 	}
 
+	/**
+	 * A language wiki on which every page exists and none is a redirect.
+	 */
+	private function newOpenDb(): IReadableDatabase {
+		$db = $this->createMock( IReadableDatabase::class );
+		$db->method( 'newSelectQueryBuilder' )->willReturnCallback(
+			static fn () => new SelectQueryBuilder( $db )
+		);
+		$db->method( 'selectRow' )->willReturnCallback(
+			static function ( $table, $vars, $conds ) {
+				$table = (array)$table;
+				return reset( $table ) === 'page'
+					? (object)self::pageRow( 1, $conds['page_namespace'], $conds['page_title'] )
+					: false;
+			}
+		);
+		$db->method( 'select' )->willReturn( new FakeResultWrapper( [] ) );
+		return $db;
+	}
+
 	private static function pageRow( int $id, int $ns, string $title, bool $redirect = false ): array {
 		return [
 			'page_id' => $id,

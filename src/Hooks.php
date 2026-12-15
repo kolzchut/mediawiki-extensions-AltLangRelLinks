@@ -11,6 +11,7 @@ namespace MediaWiki\Extension\AltLangRelLinks;
 use LocalisationCache;
 use MediaWiki\Config\Config;
 use MediaWiki\Hook\LinksUpdateCompleteHook;
+use MediaWiki\Hook\PageMoveCompleteHook;
 use MediaWiki\Language\LanguageCode;
 use MediaWiki\Languages\LanguageConverterFactory;
 use MediaWiki\Languages\LanguageFactory;
@@ -30,13 +31,15 @@ use Wikimedia\Rdbms\IConnectionProvider;
 class Hooks implements
 	BeforePageDisplayHook,
 	LinksUpdateCompleteHook,
-	PageDeleteCompleteHook
+	PageDeleteCompleteHook,
+	PageMoveCompleteHook
 {
 
 	/** @var array<string,string> language code => wiki ID */
 	private array $wikis;
 	private ?string $hubLanguage;
 	private ?HubLookup $hubLookup = null;
+	private ?TargetLookup $targetLookup = null;
 	/** @var WikiNamespaces[] by language */
 	private array $wikiNamespaces = [];
 
@@ -136,12 +139,17 @@ class Hooks implements
 
 		$urls = [];
 		foreach ( $set['links'] as $lang => $text ) {
-			$url = $lang === $currentLanguage
-				? $title->getCanonicalURL()
-				: $this->getInterlanguageUrl(
-					$lang,
-					$this->getWikiNamespaces( $lang )->normaliseTitle( $text )
-				);
+			if ( $lang === $currentLanguage ) {
+				$urls[$lang] = $title->getCanonicalURL();
+				continue;
+			}
+			if ( !$this->isServedByItsWiki( $lang, $text ) ) {
+				continue;
+			}
+			$url = $this->getInterlanguageUrl(
+				$lang,
+				$this->getWikiNamespaces( $lang )->normaliseTitle( $text )
+			);
 			if ( $url !== null ) {
 				$urls[$lang] = $url;
 			}
@@ -172,6 +180,35 @@ class Hooks implements
 			: in_array( $namespace, (array)$namespaces, true );
 	}
 
+	/**
+	 * Whether the version named $text exists on the wiki for $lang and is served
+	 * there. A missing page answers 404, and an untranslated page is a redirect
+	 * to the Hebrew page that answers 302, so neither may be an alternate.
+	 * A page that redirects within its own wiki is kept: it is served there.
+	 */
+	private function isServedByItsWiki( string $lang, string $text ): bool {
+		if ( !isset( $this->wikis[$lang] ) ) {
+			// No wiki to ask, as with an empty $wgAltLangRelLinksWikis.
+			return true;
+		}
+		[ $namespace, $dbKey ] = HubLookup::splitTitle(
+			$text,
+			$this->getWikiNamespaces( $lang ),
+			$this->languageFactory->getLanguage( $lang )
+		);
+		try {
+			$status = $this->getTargetLookup()->getStatus( $this->wikis[$lang], $namespace, $dbKey );
+		} catch ( DBError $e ) {
+			// Keep the alternate rather than fail the view.
+			LoggerFactory::getInstance( 'AltLangRelLinks' )->warning(
+				'Target lookup failed for {lang}:{title}: {error}',
+				[ 'lang' => $lang, 'title' => $text, 'error' => $e->getMessage() ]
+			);
+			return true;
+		}
+		return $status === TargetLookup::PAGE || $status === TargetLookup::LOCAL_REDIRECT;
+	}
+
 	private function getInterlanguageUrl( string $lang, string $text ): ?string {
 		$target = $this->titleFactory->newFromText( "$lang:$text" );
 		if ( !$target || $target->getInterwiki() !== $lang ) {
@@ -186,10 +223,13 @@ class Hooks implements
 	 * @inheritDoc
 	 */
 	public function onLinksUpdateComplete( $linksUpdate, $ticket ) {
+		$page = $linksUpdate->getTitle();
 		if ( $this->isHubWiki() ) {
-			$page = $linksUpdate->getTitle();
 			$this->getHubLookup()->purge( $page->getNamespace(), $page->getDBkey() );
 		}
+		// The page may have just been created, or turned from a redirect into a
+		// translation.
+		$this->purgeTarget( $page->getNamespace(), $page->getDBkey() );
 	}
 
 	/**
@@ -200,6 +240,29 @@ class Hooks implements
 	) {
 		if ( $this->isHubWiki() ) {
 			$this->getHubLookup()->purge( $page->getNamespace(), $page->getDBkey() );
+		}
+		$this->purgeTarget( $page->getNamespace(), $page->getDBkey() );
+	}
+
+	/**
+	 * A move without a redirect leaves no page behind, and no links update for
+	 * the old title.
+	 *
+	 * @inheritDoc
+	 */
+	public function onPageMoveComplete( $old, $new, $user, $pageid, $redirid, $reason, $revision ) {
+		$this->purgeTarget( $old->getNamespace(), $old->getDBkey() );
+		$this->purgeTarget( $new->getNamespace(), $new->getDBkey() );
+	}
+
+	/**
+	 * Clear the cached target status of a page of the current wiki, when the
+	 * current wiki is one of the farm's language wikis.
+	 */
+	private function purgeTarget( int $namespace, string $dbKey ): void {
+		$wiki = WikiMap::getCurrentWikiId();
+		if ( in_array( $wiki, $this->wikis, true ) ) {
+			$this->getTargetLookup()->purge( $wiki, $namespace, $dbKey );
 		}
 	}
 
@@ -224,6 +287,22 @@ class Hooks implements
 		return $this->wikiNamespaces[$lang];
 	}
 
+	private function getTargetLookup(): TargetLookup {
+		$this->targetLookup ??= new TargetLookup(
+			$this->connectionProvider,
+			$this->wanCache,
+			$this->getSiteKey()
+		);
+		return $this->targetLookup;
+	}
+
+	/**
+	 * Every wiki of a site shares the canonical server, and main and teen do not.
+	 */
+	private function getSiteKey(): string {
+		return md5( (string)$this->config->get( MainConfigNames::CanonicalServer ) );
+	}
+
 	private function getHubLookup(): HubLookup {
 		$this->hubLookup ??= new HubLookup(
 			$this->connectionProvider,
@@ -231,9 +310,7 @@ class Hooks implements
 			$this->languageFactory->getLanguage( $this->hubLanguage ),
 			$this->getWikiNamespaces( $this->hubLanguage ),
 			$this->wikis[$this->hubLanguage],
-			// Every wiki of a site shares the canonical server, and main and
-			// teen do not.
-			md5( (string)$this->config->get( MainConfigNames::CanonicalServer ) )
+			$this->getSiteKey()
 		);
 		return $this->hubLookup;
 	}
