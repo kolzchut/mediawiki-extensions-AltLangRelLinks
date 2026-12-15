@@ -184,7 +184,10 @@ class Hooks implements
 	 * Whether the version named $text exists on the wiki for $lang and is served
 	 * there. A missing page answers 404, and an untranslated page is a redirect
 	 * to the Hebrew page that answers 302, so neither may be an alternate.
-	 * A page that redirects within its own wiki is kept: it is served there.
+	 * A page that redirects within its own wiki is served there as the page it
+	 * leads to, so it is kept only when that page is in an alternate namespace.
+	 * A redirect into a namespace outside them, such as main's limbo namespace,
+	 * serves a page that is noindex or that has no alternates of its own.
 	 */
 	private function isServedByItsWiki( string $lang, string $text ): bool {
 		if ( !isset( $this->wikis[$lang] ) ) {
@@ -197,7 +200,7 @@ class Hooks implements
 			$this->languageFactory->getLanguage( $lang )
 		);
 		try {
-			$status = $this->getTargetLookup()->getStatus( $this->wikis[$lang], $namespace, $dbKey );
+			$target = $this->getTargetLookup()->getTarget( $this->wikis[$lang], $namespace, $dbKey );
 		} catch ( DBError $e ) {
 			// Keep the alternate rather than fail the view.
 			LoggerFactory::getInstance( 'AltLangRelLinks' )->warning(
@@ -206,7 +209,12 @@ class Hooks implements
 			);
 			return true;
 		}
-		return $status === TargetLookup::PAGE || $status === TargetLookup::LOCAL_REDIRECT;
+		if ( $target['status'] === TargetLookup::LOCAL_REDIRECT ) {
+			// A redirect whose target could not be read is kept, as before.
+			return $target['redirectNamespace'] === null
+				|| $this->isAlternateNamespace( $target['redirectNamespace'] );
+		}
+		return $target['status'] === TargetLookup::PAGE;
 	}
 
 	private function getInterlanguageUrl( string $lang, string $text ): ?string {
